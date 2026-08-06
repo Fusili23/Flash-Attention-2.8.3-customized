@@ -135,6 +135,11 @@ struct Flash_fwd_params : public Qkv_params {
 
     int num_splits;  // For split-KV version
 
+    // K/V smem pipeline depth for the split-KV kernel. 0 or 1 == upstream single-buffered
+    // behaviour; 2 == double-buffered. Selects a compile-time kStages instantiation at
+    // launch, so sweeping stage counts needs no rebuild.
+    int num_stages;
+
     void * __restrict__ alibi_slopes_ptr;
     index_t alibi_slopes_batch_stride;
 

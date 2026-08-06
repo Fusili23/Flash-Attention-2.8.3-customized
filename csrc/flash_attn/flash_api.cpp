@@ -2,6 +2,8 @@
  * Copyright (c) 2024, Tri Dao.
  ******************************************************************************/
 
+#include <cstdlib>  // std::getenv / std::atoi for FA2_NUM_STAGES
+
 // Include these 2 headers instead of torch/extension.h since we don't need all of the torch headers.
 #include <torch/python.h>
 #include <torch/nn/functional.h>
@@ -302,7 +304,7 @@ std::tuple<at::Tensor, at::Tensor> set_params_splitkv(Flash_fwd_params &params, 
     const int num_splits, const int num_sm, struct c10::TensorOptions opts) {
 
     // This needs to match with run_mha_fwd_splitkv_dispatch
-    const int block_n = head_size <= 64 ? 256 : (head_size <= 128 ? 128 : 64);
+    const int block_n = head_size <= 64 ? 256 : 64;
     const int num_n_blocks = (max_seqlen_k + block_n - 1) / block_n;
     // Technically kBlockM = 64 only for the splitKV kernels, not the standard kernel.
     // In any case we don't expect seqlen_q to be larger than 64 for inference.
@@ -324,6 +326,14 @@ std::tuple<at::Tensor, at::Tensor> set_params_splitkv(Flash_fwd_params &params, 
         }
         TORCH_CHECK(params.num_splits <= 128, "num_splits > 128 not supported");
     }
+
+    // K/V smem pipeline depth for the split-KV kernel. Read once from the environment so
+    // a stage sweep needs no rebuild and no Python API change: FA2_NUM_STAGES=2 python x.py
+    static const int num_stages_env = [] {
+        const char *s = std::getenv("FA2_NUM_STAGES");
+        return s != nullptr ? std::atoi(s) : 1;
+    }();
+    params.num_stages = num_stages_env;
 
     return std::make_tuple(softmax_lse_accum, out_accum);
 }
@@ -755,6 +765,10 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
 }
 
 void run_mha_bwd(Flash_bwd_params &params, cudaStream_t stream) {
+    // Upstream's FLASHATTENTION_DISABLE_BACKWARD guard covers the mha_bwd API entry
+    // points but not this dispatcher, which still references every run_mha_bwd_<>
+    // instantiation and breaks linking when the backward objects are not built.
+#ifndef FLASHATTENTION_DISABLE_BACKWARD
     FP16_SWITCH(!params.is_bf16, [&] {
         HEADDIM_SWITCH(params.d, [&] {
             BOOL_SWITCH(params.is_causal, Is_causal, [&] {
@@ -762,6 +776,9 @@ void run_mha_bwd(Flash_bwd_params &params, cudaStream_t stream) {
             });
         });
     });
+#else
+    TORCH_CHECK(false, "This flash attention build does not support backward.");
+#endif
 }
 
 std::vector<at::Tensor>

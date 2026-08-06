@@ -26,6 +26,20 @@
     }                                           \
   }()
 
+// Selects the split-KV kernel's K/V smem pipeline depth at launch time, so sweeping
+// stage counts costs no rebuild. Anything other than 2 maps to the upstream
+// single-buffered path.
+#define STAGES_SWITCH(NUM_STAGES, CONST_NAME, ...) \
+  [&] {                                            \
+    if (NUM_STAGES == 2) {                         \
+      constexpr static int CONST_NAME = 2;         \
+      return __VA_ARGS__();                        \
+    } else {                                       \
+      constexpr static int CONST_NAME = 1;         \
+      return __VA_ARGS__();                        \
+    }                                              \
+  }()
+
 #ifdef FLASHATTENTION_DISABLE_DROPOUT
   #define DROPOUT_SWITCH(COND, CONST_NAME, ...) \
   [&] {                                         \

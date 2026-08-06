@@ -47,6 +47,7 @@ struct Flash_kernel_traits {
 
 // If Share_Q_K_smem is true, that forces Is_Q_in_regs to be true
 template<int kHeadDim_, int kBlockM_, int kBlockN_, int kNWarps_, bool Is_Q_in_regs_=false, bool Share_Q_K_smem_=false, typename elem_type=cutlass::half_t,
+         int kStages_=1,
          typename Base=Flash_kernel_traits<kHeadDim_, kBlockM_, kBlockN_, kNWarps_, elem_type> >
 struct Flash_fwd_kernel_traits : public Base {
     using Element = typename Base::Element;
@@ -58,6 +59,12 @@ struct Flash_fwd_kernel_traits : public Base {
 
     static constexpr bool Share_Q_K_smem = Share_Q_K_smem_;
     static constexpr bool Is_Q_in_regs = Is_Q_in_regs_ || Share_Q_K_smem;
+
+    // Number of K/V smem pipeline stages. kStages == 1 reproduces upstream single-buffered
+    // behaviour exactly; only the split-KV (decode) kernel honours kStages > 1.
+    static constexpr int kStages = kStages_;
+    static_assert(kStages >= 1);
+    static_assert(kStages == 1 || !Share_Q_K_smem, "Multi-stage KV is incompatible with Share_Q_K_smem");
 
     // The number of threads.
     static constexpr int kNWarps = kNWarps_;
@@ -105,7 +112,8 @@ struct Flash_fwd_kernel_traits : public Base {
     using SmemCopyAtomOaccum = Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, ElementAccum>;
 
     static constexpr int kSmemQSize = size(SmemLayoutQ{}) * sizeof(Element);
-    static constexpr int kSmemKVSize = size(SmemLayoutKV{}) * 2 * sizeof(Element);
+    // The `* 2` is K and V; the `* kStages` is the pipeline depth of each.
+    static constexpr int kSmemKVSize = size(SmemLayoutKV{}) * 2 * kStages * sizeof(Element);
     static constexpr int kSmemSize = Share_Q_K_smem ? std::max(kSmemQSize, kSmemKVSize) : kSmemQSize + kSmemKVSize;
 
     static constexpr int kGmemElemsPerLoad = sizeof(cute::uint128_t) / sizeof(Element);

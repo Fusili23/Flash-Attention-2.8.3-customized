@@ -123,6 +123,11 @@ void run_flash_splitkv_fwd(Flash_fwd_params &params, cudaStream_t stream) {
                                 if (smem_size >= 48 * 1024) {
                                     C10_CUDA_CHECK(cudaFuncSetAttribute(
                                         kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+                                    // Absent upstream: without this the L1/smem carveout stays at its
+                                    // default and the smem-derived occupancy ceiling never opens up.
+                                    C10_CUDA_CHECK(cudaFuncSetAttribute(
+                                        kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                        cudaSharedmemCarveoutMaxShared));
                                 }
                                 kernel<<<grid, Kernel_traits::kNThreads, smem_size, stream>>>(params);
                                 C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -165,8 +170,13 @@ void run_mha_fwd_splitkv_dispatch(Flash_fwd_params &params, cudaStream_t stream)
     constexpr static int kBlockM = 64;  // Fixed for all head dimensions
     // TD [2023-08-28]: nvcc segfaults for headdim 96 with block size 64 x 256,
     // and for headdim 192 with block size 64 x 128.
-    constexpr static int kBlockN = Headdim <= 64 ? 256 : (Headdim <= 128 ? 128 : 64);
-    run_flash_splitkv_fwd<Flash_fwd_kernel_traits<Headdim, kBlockM, kBlockN, 4, false, false, T>, Is_causal>(params, stream);
+    // Upstream uses kBlockN = 128 for 64 < Headdim <= 128; we use 64 so that two
+    // pipeline stages fit in the same smem footprint as one upstream tile
+    // (and kBlockN = 64 alone measured faster on Orin Nano in earlier phases).
+    constexpr static int kBlockN = Headdim <= 64 ? 256 : 64;
+    STAGES_SWITCH(params.num_stages, kStages, [&] {
+        run_flash_splitkv_fwd<Flash_fwd_kernel_traits<Headdim, kBlockM, kBlockN, 4, false, false, T, kStages>, Is_causal>(params, stream);
+    });
 }
 
 template<typename T, bool Is_causal>

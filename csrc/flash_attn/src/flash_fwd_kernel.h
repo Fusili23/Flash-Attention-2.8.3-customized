@@ -647,6 +647,16 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
     auto smem_thr_copy_V = smem_tiled_copy_V.get_thread_slice(tidx);
     Tensor tOsVt = smem_thr_copy_V.partition_S(sVt);
 
+    // K/V smem double-buffering (kStages == 2). Smem layout is [Q][K0][V0][K1][V1]:
+    // stage 0 aliases the single-buffered layout byte-for-byte and stage 1 is appended.
+    // A stage is selected by adding a fixed element offset to the cp.async destinations
+    // (tKsK, tVsV) and to the MMA smem sources (tSsK for QK^T, tOsVt for PV). The stage
+    // stride (one K tile + one V tile) is a large power-of-two multiple of the swizzle
+    // period, so the offset commutes with the smem swizzle.
+    constexpr int kStages = Kernel_traits::kStages;
+    static_assert(kStages == 1 || kStages == 2, "splitkv kernel supports kStages 1 or 2");
+    [[maybe_unused]] constexpr int kStageStride = 2 * cute::size(typename Kernel_traits::SmemLayoutKV{});
+
     // PREDICATES
     //
 
@@ -821,6 +831,14 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
     }
 
     int n_block = n_block_max - 1;
+
+    // Declared before the kStages branch because the epilogue reads it; construction does no work.
+    FLASH_NAMESPACE::Softmax<2 * size<1>(acc_o)> softmax;
+
+    if constexpr (kStages == 1) {
+
+    // ======================= kStages == 1: upstream single-buffered path, verbatim =======================
+
     // We don't need to clear the sK smem tiles since we'll mask out the scores anyway.
     FLASH_NAMESPACE::copy<Is_even_MN, Is_even_K>(gmem_tiled_copy_QKV, tKgK, tKsK, tKVcKV, tKVpKV,
                                        binfo.actual_seqlen_k - n_block * kBlockN);
@@ -832,8 +850,6 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
     // __syncthreads();
 
     clear(acc_o);
-
-    FLASH_NAMESPACE::Softmax<2 * size<1>(acc_o)> softmax;
 
     const float alibi_slope = !Has_alibi ? 0.0f : reinterpret_cast<float *>(params.alibi_slopes_ptr)[bidb * params.alibi_slopes_batch_stride + bidh] / params.scale_softmax;
     FLASH_NAMESPACE::Mask<Is_causal, Is_local, Has_alibi> mask(binfo.actual_seqlen_k, binfo.actual_seqlen_q, params.window_size_left, params.window_size_right, alibi_slope);
@@ -990,6 +1006,210 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
         Tensor tOrP = make_tensor(rP.data(), FLASH_NAMESPACE::convert_layout_acc_Aregs<typename Kernel_traits::TiledMma>(rP.layout()));
 
         FLASH_NAMESPACE::gemm_rs(acc_o, tOrP, tOrVt, tOsVt, tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
+    }
+
+    } else {
+
+    // ======================= kStages == 2: double-buffered K/V pipeline =======================
+    //
+    // Tile fetches are issued ahead of the iteration that consumes them, and each wait
+    // drains only up to the tile it actually needs (cp.async commit groups complete in
+    // FIFO order), so the memory system always has tiles in flight while the MMAs run:
+    //
+    //   prologue: issue K0 | V0 | K1 | V1          (one commit group each)
+    //   iter t=0: wait K0 | QK^T | wait V0, issue K2 | softmax, PV
+    //   iter t>0: wait Kt, issue V(t+1) | QK^T | wait Vt, issue K(t+2) | softmax, PV
+    //
+    // Tile X goes to smem stage (t_X % 2) where t_X is the iteration that consumes it.
+    // Compared with upstream, the steady state keeps two tiles in flight instead of one,
+    // and each fetch has a full iteration of compute to hide under instead of half.
+    //
+    // Every issue slot ends with exactly one cp_async_fence even when there is no tile
+    // left to fetch (that makes an empty commit group, which completes immediately):
+    // the wait<N> counts above rely on a fixed number of groups per iteration.
+
+    // Block index of the next K / V tile to issue. The two run ahead of the consuming
+    // iteration by different amounts, so they need separate counters.
+    int nK_next = n_block;
+    int nV_next = n_block;
+
+    // Move the gK / gV gmem pointers from block n_cur to block n_cur - 1. Same
+    // arithmetic as the upstream in-loop advances, factored out because the issue
+    // sites are shared between the prologue and both loops.
+    auto advance_gK = [&](const int n_cur) {
+        if (block_table == nullptr) {
+            tKgK.data() = tKgK.data() + (-int(kBlockN * params.k_row_stride));
+        } else {
+            const int block_table_idx_cur = n_cur * kBlockN / params.page_block_size;
+            const int block_table_offset_cur = n_cur * kBlockN - block_table_idx_cur * params.page_block_size;
+            const int block_table_idx_next = (n_cur - 1) * kBlockN / params.page_block_size;
+            const int block_table_offset_next = (n_cur - 1) * kBlockN - block_table_idx_next * params.page_block_size;
+            tKgK.data() = tKgK.data() + (block_table[block_table_idx_next] - block_table[block_table_idx_cur]) * params.k_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.k_row_stride;
+        }
+    };
+    auto advance_gV = [&](const int n_cur) {
+        if (block_table == nullptr) {
+            tVgV.data() = tVgV.data() + (-int(kBlockN * params.v_row_stride));
+        } else {
+            const int block_table_idx_cur = n_cur * kBlockN / params.page_block_size;
+            const int block_table_offset_cur = n_cur * kBlockN - block_table_idx_cur * params.page_block_size;
+            const int block_table_idx_next = (n_cur - 1) * kBlockN / params.page_block_size;
+            const int block_table_offset_next = (n_cur - 1) * kBlockN - block_table_idx_next * params.page_block_size;
+            tVgV.data() = tVgV.data() + (block_table[block_table_idx_next] - block_table[block_table_idx_cur]) * params.v_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.v_row_stride;
+        }
+    };
+
+    const auto tKsK_base = tKsK.data();
+    const auto tVsV_base = tVsV.data();
+    const auto tSsK_base = tSsK.data();
+    const auto tOsVt_base = tOsVt.data();
+
+    auto issue_K = [&](const int write_stage) {
+        if (nK_next >= n_block_min) {
+            if (nK_next < n_block_max - 1) { advance_gK(nK_next + 1); }
+            tKsK.data() = tKsK_base + write_stage * kStageStride;
+            if (nK_next == n_block_max - 1) {
+                // Topmost block: seqlen_k may end mid-block, so the copy is masked. No
+                // clear needed, the scores get masked instead.
+                FLASH_NAMESPACE::copy<Is_even_MN, Is_even_K>(gmem_tiled_copy_QKV, tKgK, tKsK, tKVcKV, tKVpKV,
+                                                   binfo.actual_seqlen_k - nK_next * kBlockN);
+            } else {
+                FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tKgK, tKsK, tKVcKV, tKVpKV);
+            }
+            --nK_next;
+        }
+        cute::cp_async_fence();
+    };
+    auto issue_V = [&](const int write_stage) {
+        if (nV_next >= n_block_min) {
+            if (nV_next < n_block_max - 1) { advance_gV(nV_next + 1); }
+            tVsV.data() = tVsV_base + write_stage * kStageStride;
+            if (nV_next == n_block_max - 1) {
+                // Topmost block: rows past seqlen_k must be zeroed, they feed the PV matmul directly.
+                FLASH_NAMESPACE::copy<Is_even_MN, Is_even_K, /*Clear_OOB_MN=*/true>(
+                    gmem_tiled_copy_QKV, tVgV, tVsV, tKVcKV, tKVpKV, binfo.actual_seqlen_k - nV_next * kBlockN
+                );
+            } else {
+                FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tVgV, tVsV, tKVcKV, tKVpKV);
+            }
+            --nV_next;
+        }
+        cute::cp_async_fence();
+    };
+
+    // Prologue: fill both stages. K0 shares its commit group with the Q copy issued
+    // above (upstream's K copy does too), so the first wait also covers Q.
+    issue_K(0);
+    issue_V(0);
+    issue_K(1);
+    issue_V(1);
+
+    clear(acc_o);
+
+    const float alibi_slope = !Has_alibi ? 0.0f : reinterpret_cast<float *>(params.alibi_slopes_ptr)[bidb * params.alibi_slopes_batch_stride + bidh] / params.scale_softmax;
+    FLASH_NAMESPACE::Mask<Is_causal, Is_local, Has_alibi> mask(binfo.actual_seqlen_k, binfo.actual_seqlen_q, params.window_size_left, params.window_size_right, alibi_slope);
+
+    // Same masking-iteration split as upstream: the first n_masking_steps iterations
+    // mask the scores, the rest don't.
+    constexpr int n_masking_steps = (!Is_causal && !Is_local)
+        ? 1
+        : ((Is_even_MN && Is_causal) ? cute::ceil_div(kBlockM, kBlockN) : cute::ceil_div(kBlockM, kBlockN) + 1);
+    // Smem stage the current iteration consumes; the write slots are derived from it
+    // (K prefetch goes to the current stage, V prefetch to the other one).
+    int stage = 0;
+    #pragma unroll
+    for (int masking_step = 0; masking_step < n_masking_steps; ++masking_step, --n_block) {
+        Tensor acc_s = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{});  // (MMA=4, MMA_M, MMA_N)
+        clear(acc_s);
+        if (masking_step == 0) {
+            // All four prologue groups are outstanding; complete the oldest (K0 + Q).
+            FLASH_NAMESPACE::cp_async_wait<3>();
+            __syncthreads();
+            // No V issue on the first iteration: both stages' V tiles are already in
+            // flight from the prologue, and the next free V slot only opens up once
+            // this iteration's PV matmul has consumed it.
+        } else {
+            // Complete K of this stage; two newer groups stay in flight.
+            FLASH_NAMESPACE::cp_async_wait<2>();
+            __syncthreads();
+            issue_V(stage ^ 1);
+        }
+
+        tSsK.data() = tSsK_base + stage * kStageStride;
+        FLASH_NAMESPACE::gemm(
+            acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma, smem_tiled_copy_Q, smem_tiled_copy_K,
+            smem_thr_copy_Q, smem_thr_copy_K
+        );
+        if constexpr (Is_softcap){
+            FLASH_NAMESPACE::apply_softcap(acc_s, params.softcap);
+        }
+
+        mask.template apply_mask<Is_causal, Is_even_MN>(
+            acc_s, n_block * kBlockN, m_block * kBlockM + (tidx / 32) * 16 + (tidx % 32) / 4, kNWarps * 16
+        );
+
+        // Complete V of this stage; the just-issued K (and the other stage's V) stay
+        // in flight under the softmax and PV matmul. The syncthreads also makes every
+        // thread done reading K of this stage, so its slot is safe to overwrite.
+        FLASH_NAMESPACE::cp_async_wait<2>();
+        __syncthreads();
+        issue_K(stage);
+
+        // We have key_padding_mask so we'll need to Check_inf
+        masking_step == 0
+            ? softmax.template softmax_rescale_o</*Is_first=*/true,  /*Check_inf=*/Is_causal || Is_local || !Is_even_MN>(acc_s, acc_o, params.scale_softmax_log2)
+            : softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/Is_causal || Is_local || !Is_even_MN>(acc_s, acc_o, params.scale_softmax_log2);
+
+        // Convert acc_s from fp32 to fp16/bf16
+        Tensor rP = FLASH_NAMESPACE::convert_type<Element>(acc_s);
+        Tensor tOrP = make_tensor(rP.data(), FLASH_NAMESPACE::convert_layout_acc_Aregs<typename Kernel_traits::TiledMma>(rP.layout()));
+
+        tOsVt.data() = tOsVt_base + stage * kStageStride;
+        FLASH_NAMESPACE::gemm_rs(acc_o, tOrP, tOrVt, tOsVt, tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
+
+        stage ^= 1;
+        // This check is at the end of the loop since we always have at least 1 iteration
+        if (n_masking_steps > 1 && n_block <= n_block_min) {
+            --n_block;
+            break;
+        }
+    }
+
+    // These are the iterations where we don't need masking on S
+    for (; n_block >= n_block_min; --n_block) {
+        Tensor acc_s = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{});  // (MMA=4, MMA_M, MMA_N)
+        clear(acc_s);
+        FLASH_NAMESPACE::cp_async_wait<2>();
+        __syncthreads();
+        issue_V(stage ^ 1);
+
+        tSsK.data() = tSsK_base + stage * kStageStride;
+        FLASH_NAMESPACE::gemm(
+            acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma, smem_tiled_copy_Q, smem_tiled_copy_K,
+            smem_thr_copy_Q, smem_thr_copy_K
+        );
+        if constexpr (Is_softcap){
+            FLASH_NAMESPACE::apply_softcap(acc_s, params.softcap);
+        }
+
+        FLASH_NAMESPACE::cp_async_wait<2>();
+        __syncthreads();
+        issue_K(stage);
+
+        mask.template apply_mask</*Causal_mask=*/false>(
+            acc_s, n_block * kBlockN, m_block * kBlockM + (tidx / 32) * 16 + (tidx % 32) / 4, kNWarps * 16
+        );
+        softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/Is_local>(acc_s, acc_o, params.scale_softmax_log2);
+
+        Tensor rP = FLASH_NAMESPACE::convert_type<Element>(acc_s);
+        Tensor tOrP = make_tensor(rP.data(), FLASH_NAMESPACE::convert_layout_acc_Aregs<typename Kernel_traits::TiledMma>(rP.layout()));
+
+        tOsVt.data() = tOsVt_base + stage * kStageStride;
+        FLASH_NAMESPACE::gemm_rs(acc_o, tOrP, tOrVt, tOsVt, tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
+
+        stage ^= 1;
+    }
+
     }
 
     // Epilogue
