@@ -27,12 +27,18 @@
   }()
 
 // Selects the split-KV kernel's K/V smem pipeline depth at launch time, so sweeping
-// stage counts costs no rebuild. Anything other than 2 maps to the upstream
+// stage counts costs no rebuild. Anything other than 2..4 maps to the upstream
 // single-buffered path.
 #define STAGES_SWITCH(NUM_STAGES, CONST_NAME, ...) \
   [&] {                                            \
     if (NUM_STAGES == 2) {                         \
       constexpr static int CONST_NAME = 2;         \
+      return __VA_ARGS__();                        \
+    } else if (NUM_STAGES == 3) {                  \
+      constexpr static int CONST_NAME = 3;         \
+      return __VA_ARGS__();                        \
+    } else if (NUM_STAGES == 4) {                  \
+      constexpr static int CONST_NAME = 4;         \
       return __VA_ARGS__();                        \
     } else {                                       \
       constexpr static int CONST_NAME = 1;         \
