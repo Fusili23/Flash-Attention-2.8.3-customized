@@ -96,6 +96,16 @@
   #define LOCAL_SWITCH BOOL_SWITCH
 #endif
 
+#ifdef FA2_EXPERIMENT_HDIM128_BF16
+  // COND is `!params.is_bf16`, so a true COND means fp16 was requested.
+  #define FP16_SWITCH(COND, ...)             \
+  [&] {                                      \
+    TORCH_CHECK(!(COND), "This build only supports bf16 "                        \
+                         "(FA2_EXPERIMENT_HDIM128_BF16).");                      \
+    using elem_type = cutlass::bfloat16_t;   \
+    return __VA_ARGS__();                    \
+  }()
+#else
 #define FP16_SWITCH(COND, ...)               \
   [&] {                                      \
     if (COND) {                              \
@@ -106,7 +116,22 @@
       return __VA_ARGS__();                  \
     }                                        \
   }()
+#endif
 
+// FA2_EXPERIMENT_HDIM128_BF16 builds only the head-dim 128 / bf16 instantiations.
+// This is the decode configuration under study; dropping the other 44 translation
+// units takes a full rebuild from ~2 h to ~10 min on the Jetson. Unsupported shapes
+// fail loudly rather than silently computing with the wrong instantiation.
+#ifdef FA2_EXPERIMENT_HDIM128_BF16
+  #define HEADDIM_SWITCH(HEADDIM, ...)     \
+  [&] {                                    \
+    TORCH_CHECK(HEADDIM > 64 && HEADDIM <= 128,                                  \
+                "This build only supports head_size in (64, 128] "               \
+                "(FA2_EXPERIMENT_HDIM128_BF16).");                               \
+    constexpr static int kHeadDim = 128;   \
+    return __VA_ARGS__();                  \
+  }()
+#else
 #define HEADDIM_SWITCH(HEADDIM, ...)   \
   [&] {                                    \
     if (HEADDIM <= 32) {                   \
@@ -129,3 +154,4 @@
       return __VA_ARGS__();                \
     }                                      \
   }()
+#endif

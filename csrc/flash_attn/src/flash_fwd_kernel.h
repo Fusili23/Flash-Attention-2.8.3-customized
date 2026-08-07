@@ -1064,10 +1064,14 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
     const auto tSsK_base = tSsK.data();
     const auto tOsVt_base = tOsVt.data();
 
-    auto issue_K = [&](const int write_stage) {
+    // Write slots are addressed by a precomputed element offset rather than a stage
+    // index: the offsets rotate by a single add per iteration, so no multiply and no
+    // per-stage code duplication is needed (round 2 stamped one loop body per stage
+    // and lost more to instruction-fetch starvation than the bookkeeping ever cost).
+    auto issue_K = [&](const int write_off) {
         if (nK_next >= n_block_min) {
             if (nK_next < n_block_max - 1) { advance_gK(nK_next + 1); }
-            tKsK.data() = tKsK_base + write_stage * kStageStride;
+            tKsK.data() = tKsK_base + write_off;
             if (nK_next == n_block_max - 1) {
                 // Topmost block: seqlen_k may end mid-block, so the copy is masked. No
                 // clear needed, the scores get masked instead.
@@ -1080,10 +1084,10 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
         }
         cute::cp_async_fence();
     };
-    auto issue_V = [&](const int write_stage) {
+    auto issue_V = [&](const int write_off) {
         if (nV_next >= n_block_min) {
             if (nV_next < n_block_max - 1) { advance_gV(nV_next + 1); }
-            tVsV.data() = tVsV_base + write_stage * kStageStride;
+            tVsV.data() = tVsV_base + write_off;
             if (nV_next == n_block_max - 1) {
                 // Topmost block: rows past seqlen_k must be zeroed, they feed the PV matmul directly.
                 FLASH_NAMESPACE::copy<Is_even_MN, Is_even_K, /*Clear_OOB_MN=*/true>(
@@ -1103,9 +1107,20 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
     // end of the block range become empty commit groups.
     #pragma unroll
     for (int s = 0; s < kStages; ++s) {
-        issue_K(s);
-        issue_V(s);
+        issue_K(s * kStageStride);
+        issue_V(s * kStageStride);
     }
+
+    // Rotating smem offsets. off_cur addresses the stage this iteration consumes;
+    // off_prev the stage consumed one iteration ago, whose V slot is free to refill.
+    // Both advance with one add and one compare per iteration.
+    int off_cur = 0;
+    int off_prev = (kStages - 1) * kStageStride;
+    auto rotate_stage = [&] {
+        off_prev = off_cur;
+        off_cur += kStageStride;
+        if (off_cur == kStages * kStageStride) { off_cur = 0; }
+    };
 
     clear(acc_o);
 
@@ -1119,11 +1134,6 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
         : ((Is_even_MN && Is_causal) ? cute::ceil_div(kBlockM, kBlockN) : cute::ceil_div(kBlockM, kBlockN) + 1);
     #pragma unroll
     for (int masking_step = 0; masking_step < n_masking_steps; ++masking_step, --n_block) {
-        // Smem stage this iteration consumes; the write slots are derived from it
-        // (K prefetch goes to the current stage, V prefetch to the stage that was
-        // consumed last iteration). The loop fully unrolls with a constexpr bound,
-        // so this folds to a constant in every unrolled copy.
-        const int stage = masking_step % kStages;
         Tensor acc_s = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{});  // (MMA=4, MMA_M, MMA_N)
         clear(acc_s);
         if (masking_step == 0) {
@@ -1138,10 +1148,10 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
             // Complete K of this stage; 2*kStages-2 newer groups stay in flight.
             FLASH_NAMESPACE::cp_async_wait<2 * kStages - 2>();
             __syncthreads();
-            issue_V((stage + kStages - 1) % kStages);
+            issue_V(off_prev);
         }
 
-        tSsK.data() = tSsK_base + stage * kStageStride;
+        tSsK.data() = tSsK_base + off_cur;
         FLASH_NAMESPACE::gemm(
             acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma, smem_tiled_copy_Q, smem_tiled_copy_K,
             smem_thr_copy_Q, smem_thr_copy_K
@@ -1159,7 +1169,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
         // this stage, so its slot is safe to overwrite.
         FLASH_NAMESPACE::cp_async_wait<2 * kStages - 2>();
         __syncthreads();
-        issue_K(stage);
+        issue_K(off_cur);
 
         // We have key_padding_mask so we'll need to Check_inf
         masking_step == 0
@@ -1170,9 +1180,10 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
         Tensor rP = FLASH_NAMESPACE::convert_type<Element>(acc_s);
         Tensor tOrP = make_tensor(rP.data(), FLASH_NAMESPACE::convert_layout_acc_Aregs<typename Kernel_traits::TiledMma>(rP.layout()));
 
-        tOsVt.data() = tOsVt_base + stage * kStageStride;
+        tOsVt.data() = tOsVt_base + off_cur;
         FLASH_NAMESPACE::gemm_rs(acc_o, tOrP, tOrVt, tOsVt, tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
 
+        rotate_stage();
         // This check is at the end of the loop since we always have at least 1 iteration
         if (n_masking_steps > 1 && n_block <= n_block_min) {
             --n_block;
@@ -1180,70 +1191,42 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
         }
     }
 
-    // These are the iterations where we don't need masking on S. Processed in cycles
-    // of kStages so that the smem stage of each body is a compile-time constant: the
-    // stage offsets become immediate operands and the per-iteration stage bookkeeping
-    // (four pointer updates with a runtime multiply) disappears from the instruction
-    // stream.
-    //
-    // The stage entering this loop is fixed at n_masking_steps % kStages: the masking
-    // loop either ran exactly n_masking_steps times, or it exhausted the block range
-    // via its break path, in which case this loop never executes and the value is
-    // unused.
-    {
-    constexpr int kStage0 = n_masking_steps % kStages;
-    // The iteration body is stamped out textually with a macro rather than a lambda:
-    // with kStages call sites nvcc stops inlining the lambda version and materializes
-    // a ~2 KB stack frame per call (observed REG:96 STACK:2128). A macro cannot fail
-    // to inline. STAGE_C must be a constant expression, so every stage offset below
-    // compiles to an immediate operand.
-#define FA2_SPLITKV_NONMASK_ITER(N_BLK, STAGE_C)                                                                       \
-    do {                                                                                                               \
-        constexpr int stage_ = (STAGE_C);                                                                              \
-        Tensor acc_s = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{});  /* (MMA,MMA_M,MMA_N) */  \
-        clear(acc_s);                                                                                                  \
-        FLASH_NAMESPACE::cp_async_wait<2 * kStages - 2>();                                                             \
-        __syncthreads();                                                                                               \
-        issue_V((stage_ + kStages - 1) % kStages);                                                                     \
-        tSsK.data() = tSsK_base + stage_ * kStageStride;                                                               \
-        FLASH_NAMESPACE::gemm(                                                                                         \
-            acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma, smem_tiled_copy_Q, smem_tiled_copy_K,                            \
-            smem_thr_copy_Q, smem_thr_copy_K                                                                           \
-        );                                                                                                             \
-        if constexpr (Is_softcap){                                                                                     \
-            FLASH_NAMESPACE::apply_softcap(acc_s, params.softcap);                                                     \
-        }                                                                                                              \
-        FLASH_NAMESPACE::cp_async_wait<2 * kStages - 2>();                                                             \
-        __syncthreads();                                                                                               \
-        issue_K(stage_);                                                                                               \
-        mask.template apply_mask</*Causal_mask=*/false>(                                                               \
-            acc_s, (N_BLK) * kBlockN, m_block * kBlockM + (tidx / 32) * 16 + (tidx % 32) / 4, kNWarps * 16             \
-        );                                                                                                             \
-        softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/Is_local>(acc_s, acc_o, params.scale_softmax_log2); \
-        Tensor rP = FLASH_NAMESPACE::convert_type<Element>(acc_s);                                                     \
-        Tensor tOrP = make_tensor(rP.data(), FLASH_NAMESPACE::convert_layout_acc_Aregs<typename Kernel_traits::TiledMma>(rP.layout())); \
-        tOsVt.data() = tOsVt_base + stage_ * kStageStride;                                                             \
-        FLASH_NAMESPACE::gemm_rs(acc_o, tOrP, tOrVt, tOsVt, tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);            \
-    } while (0)
+    // These are the iterations where we don't need masking on S. One loop body,
+    // rotating smem offsets: the pipeline depth is a template parameter but costs no
+    // code duplication, which is what makes deep pipelines viable here (see §round-3
+    // note above on instruction-fetch starvation).
+    for (; n_block >= n_block_min; --n_block) {
+        Tensor acc_s = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{});  // (MMA=4, MMA_M, MMA_N)
+        clear(acc_s);
+        FLASH_NAMESPACE::cp_async_wait<2 * kStages - 2>();
+        __syncthreads();
+        issue_V(off_prev);
 
-    // Full cycles of kStages iterations, stages compile-time.
-    for (; n_block - (kStages - 1) >= n_block_min; n_block -= kStages) {
-        FA2_SPLITKV_NONMASK_ITER(n_block, kStage0);
-        if constexpr (kStages >= 2) { FA2_SPLITKV_NONMASK_ITER(n_block - 1, (kStage0 + 1) % kStages); }
-        if constexpr (kStages >= 3) { FA2_SPLITKV_NONMASK_ITER(n_block - 2, (kStage0 + 2) % kStages); }
-        if constexpr (kStages >= 4) { FA2_SPLITKV_NONMASK_ITER(n_block - 3, (kStage0 + 3) % kStages); }
-    }
-    // Tail: fewer than kStages iterations left.
-    if (n_block >= n_block_min) {
-        FA2_SPLITKV_NONMASK_ITER(n_block, kStage0);
-        if constexpr (kStages >= 3) {
-            if (n_block - 1 >= n_block_min) { FA2_SPLITKV_NONMASK_ITER(n_block - 1, (kStage0 + 1) % kStages); }
+        tSsK.data() = tSsK_base + off_cur;
+        FLASH_NAMESPACE::gemm(
+            acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma, smem_tiled_copy_Q, smem_tiled_copy_K,
+            smem_thr_copy_Q, smem_thr_copy_K
+        );
+        if constexpr (Is_softcap){
+            FLASH_NAMESPACE::apply_softcap(acc_s, params.softcap);
         }
-        if constexpr (kStages >= 4) {
-            if (n_block - 2 >= n_block_min) { FA2_SPLITKV_NONMASK_ITER(n_block - 2, (kStage0 + 2) % kStages); }
-        }
-    }
-#undef FA2_SPLITKV_NONMASK_ITER
+
+        FLASH_NAMESPACE::cp_async_wait<2 * kStages - 2>();
+        __syncthreads();
+        issue_K(off_cur);
+
+        mask.template apply_mask</*Causal_mask=*/false>(
+            acc_s, n_block * kBlockN, m_block * kBlockM + (tidx / 32) * 16 + (tidx % 32) / 4, kNWarps * 16
+        );
+        softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/Is_local>(acc_s, acc_o, params.scale_softmax_log2);
+
+        Tensor rP = FLASH_NAMESPACE::convert_type<Element>(acc_s);
+        Tensor tOrP = make_tensor(rP.data(), FLASH_NAMESPACE::convert_layout_acc_Aregs<typename Kernel_traits::TiledMma>(rP.layout()));
+
+        tOsVt.data() = tOsVt_base + off_cur;
+        FLASH_NAMESPACE::gemm_rs(acc_o, tOrP, tOrVt, tOsVt, tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
+
+        rotate_stage();
     }
 
     }
