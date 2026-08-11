@@ -657,6 +657,21 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
     static_assert(kStages >= 1 && kStages <= 4, "splitkv kernel supports kStages 1..4");
     [[maybe_unused]] constexpr int kStageStride = 2 * cute::size(typename Kernel_traits::SmemLayoutKV{});
 
+    // Optionally hoist Q into registers once. FA2's gemm() otherwise re-reads the Q
+    // fragment from smem (ldmatrix) on every k-step of every KV tile; the register
+    // fragment tSrQ already exists either way, so this trades no extra registers for
+    // fewer instructions per iteration. Q shares the first cp.async commit group with
+    // stage 0's K, so the caller passes how many groups may remain outstanding.
+    auto load_Q_to_regs = [&](auto groups_left) {
+        if constexpr (Kernel_traits::Is_Q_in_regs) {
+            FLASH_NAMESPACE::cp_async_wait<decltype(groups_left)::value>();
+            __syncthreads();
+            Tensor tSrQ_copy_view = smem_thr_copy_Q.retile_D(tSrQ);
+            CUTE_STATIC_ASSERT_V(size<1>(tSsQ) == size<1>(tSrQ_copy_view));            // M
+            cute::copy(smem_tiled_copy_Q, tSsQ, tSrQ_copy_view);
+        }
+    };
+
     // PREDICATES
     //
 
@@ -849,6 +864,9 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
     // if (tidx == 0 && blockIdx.y == 0 && blockIdx.z == 0) { print(tKsK); }
     // __syncthreads();
 
+    // Only Q+K share the single outstanding group here, so wait for all of it.
+    load_Q_to_regs(Int<0>{});
+
     clear(acc_o);
 
     const float alibi_slope = !Has_alibi ? 0.0f : reinterpret_cast<float *>(params.alibi_slopes_ptr)[bidb * params.alibi_slopes_batch_stride + bidh] / params.scale_softmax;
@@ -892,7 +910,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
         }
         cute::cp_async_fence();
 
-        FLASH_NAMESPACE::gemm(
+        FLASH_NAMESPACE::gemm</*A_in_regs=*/Kernel_traits::Is_Q_in_regs>(
             acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma, smem_tiled_copy_Q, smem_tiled_copy_K,
             smem_thr_copy_Q, smem_thr_copy_K
         );
@@ -968,7 +986,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
         FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tVgV, tVsV, tKVcKV, tKVpKV);
         cute::cp_async_fence();
 
-        FLASH_NAMESPACE::gemm(
+        FLASH_NAMESPACE::gemm</*A_in_regs=*/Kernel_traits::Is_Q_in_regs>(
             acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma, smem_tiled_copy_Q, smem_tiled_copy_K,
             smem_thr_copy_Q, smem_thr_copy_K
         );
@@ -1118,9 +1136,20 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
     int off_prev = (kStages - 1) * kStageStride;
     auto rotate_stage = [&] {
         off_prev = off_cur;
-        off_cur += kStageStride;
-        if (off_cur == kStages * kStageStride) { off_cur = 0; }
+        if constexpr (kStages == 2) {
+            // kStageStride is a power of two and off_cur is either 0 or kStageStride,
+            // so the modular rotation degenerates to a single XOR — no compare, no
+            // branch. Double buffering is the common case, so it gets the fast path.
+            off_cur ^= kStageStride;
+        } else {
+            off_cur += kStageStride;
+            if (off_cur == kStages * kStageStride) { off_cur = 0; }
+        }
     };
+
+    // Q rides in the oldest group (with stage 0's K); the other 2*kStages-1 groups
+    // stay in flight.
+    load_Q_to_regs(Int<2 * kStages - 1>{});
 
     clear(acc_o);
 
@@ -1152,7 +1181,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
         }
 
         tSsK.data() = tSsK_base + off_cur;
-        FLASH_NAMESPACE::gemm(
+        FLASH_NAMESPACE::gemm</*A_in_regs=*/Kernel_traits::Is_Q_in_regs>(
             acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma, smem_tiled_copy_Q, smem_tiled_copy_K,
             smem_thr_copy_Q, smem_thr_copy_K
         );
@@ -1203,7 +1232,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
         issue_V(off_prev);
 
         tSsK.data() = tSsK_base + off_cur;
-        FLASH_NAMESPACE::gemm(
+        FLASH_NAMESPACE::gemm</*A_in_regs=*/Kernel_traits::Is_Q_in_regs>(
             acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma, smem_tiled_copy_Q, smem_tiled_copy_K,
             smem_thr_copy_Q, smem_thr_copy_K
         );

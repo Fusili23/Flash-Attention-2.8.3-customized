@@ -100,7 +100,9 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
 
 template<typename Kernel_traits, bool Is_causal>
 void run_flash_splitkv_fwd(Flash_fwd_params &params, cudaStream_t stream) {
-    static_assert(!Kernel_traits::Is_Q_in_regs, "SplitKV implementation does not support Is_Q_in_regs");
+    // Is_Q_in_regs is now supported: the kernel hoists Q into its register fragment
+    // once after the first cp.async group completes. Share_Q_K_smem (aliasing Q's smem
+    // with K's) remains unsupported — it would serialise the K prefetch behind Q.
     static_assert(!Kernel_traits::Share_Q_K_smem, "SplitKV implementation does not support Share_Q_K_smem");
     constexpr size_t smem_size = Kernel_traits::kSmemSize;
     const int num_m_block = (params.seqlen_q + Kernel_traits::kBlockM - 1) / Kernel_traits::kBlockM;
@@ -174,8 +176,15 @@ void run_mha_fwd_splitkv_dispatch(Flash_fwd_params &params, cudaStream_t stream)
     // pipeline stages fit in the same smem footprint as one upstream tile
     // (and kBlockN = 64 alone measured faster on Orin Nano in earlier phases).
     constexpr static int kBlockN = Headdim <= 64 ? 256 : 64;
+    // Build-time switch (rather than another runtime instantiation) so the experiment
+    // does not double the kernel count; the two wheels are A/B'd by reinstalling.
+#ifdef FA2_Q_IN_REGS
+    constexpr static bool kQInRegs = true;
+#else
+    constexpr static bool kQInRegs = false;
+#endif
     STAGES_SWITCH(params.num_stages, kStages, [&] {
-        run_flash_splitkv_fwd<Flash_fwd_kernel_traits<Headdim, kBlockM, kBlockN, 4, false, false, T, kStages>, Is_causal>(params, stream);
+        run_flash_splitkv_fwd<Flash_fwd_kernel_traits<Headdim, kBlockM, kBlockN, 4, kQInRegs, false, T, kStages>, Is_causal>(params, stream);
     });
 }
 
